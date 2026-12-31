@@ -115,3 +115,7 @@ Optional: `python3 tests/render_compare.py` compares ncurses and ANSI output dir
 ### Trust and privacy
 
 Configuration, plugins and the REPL can execute programs as you. Only use trusted files and projects; local virtual environments run project code. No automatic project Lua loading. Keep the installation and XDG directories private. `history=true` enables an additional plaintext command log at `$XDG_STATE_HOME/oyster/history` (default `~/.local/state/oyster/history`). Search reads the last 2,000 lines. Delete the file to clear it; native histories are separate. Avoid entering secrets. Settings passed through the environment, including history and transient mode, apply to newly launched processes. Use a unique `OYSTER_SOCKET` for isolated testing.
+
+## License
+
+[MIT](LICENSE). The licenses of O++, Blood and fpfmt are in [`licenses/`](licenses).
