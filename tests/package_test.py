@@ -21,6 +21,7 @@ def extract(destination):
     }
     for name in ("Blood-LICENSE", "O++-LICENSE", "fpfmt-LICENSE"):
         files[f"{LIB}/{name}"] = (ROOT / "licenses" / name, 0o644)
+    files[f"{LIB}/LICENSE"] = (ROOT / "LICENSE", 0o644)
     for tree in ("runtime", "integrations", "examples"):
         source = ROOT / tree
         directories.add(f"{LIB}/{tree}")

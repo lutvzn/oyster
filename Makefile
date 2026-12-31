@@ -49,7 +49,7 @@ stage: prepare
 	install -d "$(DESTDIR)$(PREFIX)/bin" "$(DESTDIR)$(PREFIX)/lib/oyster/bin"
 	install -m755 bin/oyster "$(DESTDIR)$(PREFIX)/lib/oyster/bin/oyster"
 	install -m755 bin/oyster-mux "$(DESTDIR)$(PREFIX)/lib/oyster/bin/oyster-mux"
-	install -m644 licenses/* "$(DESTDIR)$(PREFIX)/lib/oyster/"
+	install -m644 LICENSE licenses/* "$(DESTDIR)$(PREFIX)/lib/oyster/"
 	install -d "$(DESTDIR)$(PREFIX)/lib/oyster/runtime" "$(DESTDIR)$(PREFIX)/lib/oyster/integrations" "$(DESTDIR)$(PREFIX)/lib/oyster/examples/pearls"
 	install -m644 runtime/*.lua "$(DESTDIR)$(PREFIX)/lib/oyster/runtime/"
 	install -m644 integrations/.zshrc integrations/bashrc integrations/common integrations/fish.fish integrations/node.cjs integrations/python.py integrations/README.md "$(DESTDIR)$(PREFIX)/lib/oyster/integrations/"
