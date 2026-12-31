@@ -2,7 +2,7 @@ Lock {
   deps: [
     LockedDep {
       name: "opp"
-      url: "https://github.com/lutvzn/oplusplus.git"
+      url: "https://github.com/oplusplus/oplusplus.git"
       version: "0.1.0"
       ref: "refs/tags/v0.7.1"
       commit: "a9a9068ca2bf93561ec2522e885ba35451f79ce0"

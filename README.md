@@ -17,7 +17,7 @@ Type `Ctrl-G` then `2`, set `answer = 42`, switch to Node with `Ctrl-G 3`, and r
 
 Use Linux, Blood 0.0.28, Clang, Git, Bash 5.1+ and GNU coreutils. Install the shells/interpreters you want to use. Tests require Python 3.11+ and Node; Neovim, htop, Fish and Zsh are exercised when present.
 
-Run `make build`, or `make build BLOOD=/path/to/blood` for another Blood binary. Blood fetches two dependencies, pinned by commit and content hash in `package.lock`: the o++ interpreter from its [GitHub release tag](https://github.com/lutvzn/oplusplus/releases), and the `vt` terminal emulator from Blood's own release. Later builds work offline. `caps` in `src/package.blood` lists the host access granted to o++.
+Run `make build`, or `make build BLOOD=/path/to/blood` for another Blood binary. Blood fetches two dependencies, pinned by commit and content hash in `package.lock`: the o++ interpreter from its [GitHub release tag](https://github.com/oplusplus/oplusplus/releases), and the `vt` terminal emulator from Blood's own release. Later builds work offline. `caps` in `src/package.blood` lists the host access granted to o++.
 
 To upgrade o++, change its `tag` in `src/package.blood`, run `blood pkg lock`, and refresh `licenses/` if its license files changed. Also run `blood pkg lock` after editing `caps`. To try unreleased o++ code, temporarily replace `tag: "..."` with `branch: "..."` or `rev: "FULL_SHA"`.
 
