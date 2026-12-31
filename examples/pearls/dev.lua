@@ -1,0 +1,10 @@
+-- Copy to ~/.config/oyster/pearls/dev.lua.
+oyster.command("dev", function()
+  oyster.switch("bash")
+  oyster.open("python", "right")
+  oyster.open("node", "down")
+end)
+oyster.bind("b", function() oyster.switch("bash") end)
+oyster.on("session_switch", function(s)
+  oyster.notify("Active: "..s.name)
+end)

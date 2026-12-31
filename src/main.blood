@@ -1,0 +1,108 @@
+namespace oyster
+
+priv fn interact(words: Vec<str>) -> std.sys.Exit needs { std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<std.bytes.Bytes> = []
+    for word in words {
+        let b = std.bytes.Bytes.new()
+        b.push_str(word)
+        argv.push(move b)
+    }
+    std.sys.run_raw_inherit(std.sys.RawCommand.new(move argv), std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true
+    })?
+}
+
+priv fn run(mut vm: opp.Vm, a: opp.Args, interactive: bool) -> i64 needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = []
+    for i in 0..a.n {
+        let v = vm.arg(a, i + 1)
+        words.push(vm.to_text(v))
+    }
+    if words.is_empty() { let _ = vm.error("missing executable"); return -1 }
+    if interactive {
+        let status = interact(words)?
+        return vm.ret(a, opp.Value.int(exit_code(status))).to_i64()
+    }
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    cmd.timeout_ns = 10000000000
+    let r = std.sys.Process.run_status(cmd)?
+    let out = vm.str(r.stdout)
+    let err = vm.str(r.stderr)
+    vm.ret3(a, opp.Value.int(exit_code(r.status)), out, err).to_i64()
+}
+
+priv fn exit_code(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => 128 + number.to_i64(),
+        .Unknown => 1,
+    }
+}
+
+priv layer SessionHost: opp.Host needs { std.sys.Process, std.sys.Fs } {
+    fn call(mut vm: opp.Vm, id: u32, a: opp.Args) -> i64 {
+        if id == 4 {
+            let path = vm.arg(a, 1)
+            let dir = vm.to_text(path)
+            let names: Vec<str> = []
+            let files = std.sys.Fs.list(dir) ?? []
+            for entry in files {
+                if entry.kind is .File && entry.name.ends_with(".lua") && !entry.hidden {
+                    names.push("$dir/${entry.name}")
+                }
+            }
+            return vm.ret_str(a, std.text.join(names, "\x00")).to_i64()
+        }
+        if id == 2 || id == 3 {
+            let left = vm.arg(a, 1)
+            let right = vm.arg(a, 2)
+            let rows = vm.to_text(left)
+            let query = vm.to_text(right)
+            let answer = if id == 2 { find_profile(rows, query) } else { search(rows, query) }
+            return vm.ret_str(a, answer).to_i64()
+        }
+        try { run(mut vm, a, id == 1)? } catch {
+            std.sys.IoError { .. } => {
+                let empty = vm.str("")
+                let err = vm.str("could not launch program or command timed out")
+                vm.ret3(a, opp.Value.int(127), empty, err).to_i64()
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, SessionHost, opp.Native.Off } {
+        let vm = opp.Vm.new()
+        let _ = vm.add_host("capture")
+        let _ = vm.add_host("interactive")
+        let _ = vm.add_host("find_profile")
+        let _ = vm.add_host("search")
+        let _ = vm.add_host("pearls")
+        let path = std.sys.Process.self_path()?
+        let v = vm.str(path)
+        vm.set_global("executable", v)
+        let dir = std.sys.Fs.resolve(".")?
+        let cwd = vm.str(dir)
+        vm.set_global("working_directory", cwd)
+        let pid = std.sys.Process.pid()
+        vm.set_global("oyster_pid", opp.Value.int(pid.to_i64()))
+        let args = std.os.args()
+        let values: Vec<opp.Value> = []
+        for arg in args { values.push(vm.str(arg)) }
+        try {
+            let f = vm.eval("return function(...) arg={...}; root=assert(executable:match('^(.*)/bin/[^/]+$')); return dofile(root..'/runtime/main.lua') end", "=oyster")?
+            let result = vm.call(f[0], values)?
+            if result.len() > 0 && result[0].as_int() != 0 { return 1 }
+            0
+        } catch {
+            opp.Throw { .. } => {
+                let err = vm.err
+                std.sys.Stdio.write_err_bytes("oyster: ${vm.to_text(err)}\n")?
+                1
+            }
+        }
+    }
+}

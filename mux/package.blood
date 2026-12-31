@@ -1,0 +1,9 @@
+Package {
+    name: "mux"
+    entry: "mux.main"
+    deps: [Dep { name: "vt", source: .Blood }]
+    ffi: Ffi {
+        symbols: ["oy_*"]
+        linux: Link { c_sources: ["host.c"], c_flags: ["-std=gnu11", "-Wall", "-Wextra"] }
+    }
+}

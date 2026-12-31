@@ -1,0 +1,145 @@
+namespace mux
+
+priv fn row_color(mut out: std.bytes.Bytes, prefix: str, color: vt.Color) {
+    match color {
+        .Default => {},
+        .Indexed(i) => {
+            out.push_str(prefix)
+            out.push_str(";5;")
+            out.push_u64(i.to_u64())
+        },
+        .Rgb { r, g, b } => {
+            out.push_str(prefix)
+            out.push_str(";2;")
+            out.push_u64(r.to_u64())
+            out.push_byte(';')
+            out.push_u64(g.to_u64())
+            out.push_byte(';')
+            out.push_u64(b.to_u64())
+        },
+    }
+}
+
+priv fn row_style(mut out: std.bytes.Bytes, s: vt.Style) {
+    out.push_str("\x1b[0")
+    if (s.attrs & vt.ATTR_BOLD) != 0 { out.push_str(";1") }
+    if (s.attrs & vt.ATTR_DIM) != 0 { out.push_str(";2") }
+    if (s.attrs & vt.ATTR_ITALIC) != 0 { out.push_str(";3") }
+    if s.underline is .Single {
+        out.push_str(";4")
+    } else if !(s.underline is .None) {
+        out.push_str(";4:")
+        out.push_u64(s.underline.to_u64())
+    }
+    if (s.attrs & vt.ATTR_BLINK) != 0 { out.push_str(";5") }
+    if (s.attrs & vt.ATTR_REVERSE) != 0 { out.push_str(";7") }
+    if (s.attrs & vt.ATTR_HIDDEN) != 0 { out.push_str(";8") }
+    if (s.attrs & vt.ATTR_STRIKE) != 0 { out.push_str(";9") }
+    if (s.attrs & vt.ATTR_OVERLINE) != 0 { out.push_str(";53") }
+    row_color(mut out, ";38", vt.Style.fg(s))
+    row_color(mut out, ";48", vt.Style.bg(s))
+    row_color(mut out, ";58", vt.Style.underline_color(s))
+    out.push_byte('m')
+}
+
+// Reject the whole cluster on C0, DEL or UTF-8 encoded C1 controls.
+priv fn safe_cluster(text: str) -> bool {
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b < 32u8 || b == 127u8 { return false }
+        if b == 0xc2u8 && i + 1 < text.len() && text.byte(i + 1) < 0xa0u8 { return false }
+        i += 1
+    }
+    i > 0
+}
+
+/// Render one zero-based viewport row without moving the cursor. Links are the
+/// only OSC sequence emitted, and always closed before the row ends.
+pub fn render_row(t: vt.Terminal, row: u64) -> str {
+    if row >= t.rows() { return "" }
+    let out = std.bytes.Bytes.new()
+    let prev = vt.Style.default()
+    out.push_str("\x1b[0m")
+    let link = ""
+    let col = 0u64
+    let abs_row = t.scrollback_len()-t.viewport_offset()+row
+    let left = t.cols()
+    let right = 0u64
+    if t.selection() is .Some(sel) {
+        let (first,last) = sel.ordered()
+        if first.abs_row <= abs_row && abs_row <= last.abs_row {
+            left = if abs_row == first.abs_row && !(sel.kind is .Line) { first.col } else { 0u64 }
+            right = if abs_row == last.abs_row && !(sel.kind is .Line) { last.col+1 } else { t.cols() }
+        }
+    }
+    while col < t.cols() {
+        let cell = t.cell(row, col)
+        let style = t.style_at(row, col)
+        let wide = cell.width_bits() == vt.WIDE_PRIMARY && col + 1 < t.cols()
+        if (col >= left || (wide && col+1 == left)) && col < right {
+            style.attrs = style.attrs ^ vt.ATTR_REVERSE
+        }
+        if style != prev {
+            row_style(mut out, style)
+            prev = style
+        }
+        let next = ""
+        if cell.has_hyperlink() && t.hyperlink_at(row, col) is .Some(h) {
+            // A shared id lets the terminal join a link split over rows.
+            if safe_cluster(h.uri) && (h.id.is_empty() || safe_cluster(h.id)) {
+                next = if h.id.is_empty() { ";${h.uri}" } else { "id=${h.id};${h.uri}" }
+            }
+        }
+        if next != link {
+            out.push_str(if next.is_empty() { "\x1b]8;;\x1b\\" } else { "\x1b]8;$next\x1b\\" })
+            link = move next
+        }
+        let written = false
+        if cell.tag_bits() == vt.TAG_GRAPHEME {
+            let text = t.grapheme_at(row, col)
+            if safe_cluster(text) {
+                out.push_str(text)
+                written = true
+            }
+        } else if cell.tag_bits() == vt.TAG_CODEPOINT {
+            let cp = cell.codepoint()
+            if cp >= 32 && (cp < 127 || cp >= 160) {
+                let _ = out.push_scalar(cp)
+                written = true
+            }
+        }
+        if !written { out.push_str(if wide { "  " } else { " " }) }
+        col += if wide { 2u64 } else { 1u64 }
+    }
+    if !link.is_empty() { out.push_str("\x1b]8;;\x1b\\") }
+    out.push_str("\x1b[0m")
+    out.into_str() ?? ""
+}
+
+/// Clients always report SGR coordinates; mouse() re-encodes them per pane.
+pub fn modes(t: vt.Terminal, mouse: bool) -> str {
+    let m = t.modes()
+    let out = "\x1b[?9;1000;1002;1003;1005;1006;1015;1016l"
+    if mouse || !(m.mouse_tracking is .None) { out.push("\x1b[?1006h") }
+    out.push(match m.mouse_tracking {
+        .None => if mouse { "\x1b[?1000h" } else { "" },
+        .X10 | .Normal => "\x1b[?1000h",
+        .Button => "\x1b[?1002h",
+        .Any => "\x1b[?1003h",
+    })
+    out.push(if m.app_cursor { "\x1b[?1h" } else { "\x1b[?1l" })
+    out.push(if m.cursor_visible && t.viewport_offset() == 0 { "\x1b[?25h" } else { "\x1b[?25l" })
+    out
+}
+
+pub fn replies(mut t: vt.Terminal, mut bell: bool) -> str {
+    let events = Vec.new<vt.Event>()
+    t.drain_events(mut events)
+    let out = std.bytes.Bytes.new()
+    for ev in move events {
+        if ev is .Bell { bell = true }
+        if ev is .Reply(data) { out.push_bytes(data.view_of()) }
+    }
+    out.into_str() ?? ""
+}

@@ -1,0 +1,36 @@
+# Sourced by Bash and Zsh. Other adapters invoke this with bash.
+_oyster_render() {
+    local branch
+    branch=$(git symbolic-ref --quiet --short HEAD 2>/dev/null) || branch=
+    "$OYSTER_BIN" prompt "$1" "$2" "$branch"
+}
+
+_oyster_record() (
+    local file=${OYSTER_HISTORY-} dir=$2 line=$3
+    [[ $file == /* && ! -L $file && -n $line && $line != [[:space:]]* ]] || return 0
+    umask 077
+    if [[ -e $file ]]; then
+        [[ -f $file && -O $file ]] || return 0
+        chmod 600 "$file" || return
+    fi
+    dir=${dir//[$'\t\r\n']/ }
+    line=${line//[$'\t\r\n']/ }
+    printf '%s\t%s\t%s\n' "$1" "$dir" "$line" >> "$file"
+)
+
+_oyster_transient() {
+    [[ ${OYSTER_TRANSIENT-} == 1 && -t 2 && $TERM != dumb ]] || return 0
+    # Only redraw when the prompt and input fit on one terminal row.
+    local plain
+    plain=$(printf %s "$1" | sed -E $'s/\033\\[[0-9;:]*m//g')
+    [[ $plain$2 != *[[:cntrl:]]* && -n $2 ]] || return 0
+    (( ${#plain} + ${#2} < COLUMNS )) || return 0
+    printf '\033[1A\r\033[2K› %s\r\033[1B' "$2" >&2
+}
+
+if [[ -n ${BASH_VERSION-} && ${BASH_SOURCE[0]} == "$0" ]]; then
+    case $1 in
+        prompt) _oyster_render "$2" "$3" ;;
+        history) _oyster_record "$2" "$3" "$(cat)" ;;
+    esac
+fi

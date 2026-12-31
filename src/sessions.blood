@@ -1,0 +1,61 @@
+namespace oyster
+
+priv fn find_profile(rows: str, name: str) -> str {
+    for line in rows.lines() {
+        let fields = line.split(" ")
+        if fields.len() == 2 && fields[1] == name && fields[0].starts_with("%") {
+            return fields[0].clone()
+        }
+    }
+    ""
+}
+
+priv fn lower(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+/// Match a subsequence, preferring adjacent characters near the beginning.
+priv fn score(line: str, query: str) -> u64 {
+    let n: u64 = 0
+    let cost: u64 = 0
+    for i in 0..line.len() {
+        if n == query.len() { break }
+        if lower(line.byte(i)) == lower(query.byte(n)) { n += 1 }
+        else { cost += if n == 0 { 1 } else { 4 } }
+    }
+    if n == query.len() { cost } else { std.u64.MAX }
+}
+
+priv fn search(rows: str, query: str) -> str {
+    let best: Vec<str> = []
+    let costs: Vec<u64> = []
+    for row in rows.lines() {
+        let cost = score(row, query)
+        if cost == std.u64.MAX || row.is_empty() { continue }
+        let i = best.len()
+        if i == 15 && costs[14] <= cost { continue }
+        if i < 15 {
+            best.push("")
+            costs.push(0)
+        } else { i -= 1 }
+        while i > 0 && costs[i - 1] > cost {
+            costs[i] = costs[i - 1]
+            let prev = best[i - 1].clone()
+            best[i] = move prev
+            i -= 1
+        }
+        costs[i] = cost
+        best[i] = row.clone()
+    }
+    std.text.join(best, "\n")
+}
+
+test "profiles use exact names and tolerate closed windows" {
+    let rows = "%3 python3\n%11 python\n"
+    assert find_profile(rows, "python") == "%11"
+    assert find_profile(rows, "node") == ""
+}
+
+test "search ranks adjacent letters first" {
+    assert search("Call Something\nCSS\nxyz", "cs") == "CSS\nCall Something"
+}

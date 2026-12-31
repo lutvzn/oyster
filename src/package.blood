@@ -1,0 +1,5 @@
+Package {
+    name: "oyster"
+    entry: "oyster.main"
+    deps: [Dep { name: "opp", source: .Git { url: "https://github.com/lutvzn/oplusplus.git", tag: "v0.7.1", path: "lua" }, caps: [.Clock, .Env, .Fs, .Process, .Stdio] }]
+}

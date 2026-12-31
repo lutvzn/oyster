@@ -1,0 +1,55 @@
+# shellcheck source=/dev/null
+[[ ! -r ~/.bashrc ]] || source ~/.bashrc
+# shellcheck source=integrations/common
+source "${BASH_SOURCE[0]%/*}/common"
+
+_oyster_before() {
+    [[ -o history && $HISTCMD -gt $_oyster_next && -n ${HISTFILE-} && $HISTFILE != /dev/null ]] || return 0
+    local HISTTIMEFORMAT='' entry
+    entry=$(builtin history 1)
+    [[ $entry =~ ^[[:space:]]*[0-9]+\ \ (.*)$ ]] || return 0
+    entry=${BASH_REMATCH[1]}
+    _oyster_record bash "$PWD" "$entry"
+    _oyster_transient "$_oyster_raw" "$entry"
+}
+
+_oyster_capture() {
+    _oyster_status=$? _oyster_end=${EPOCHREALTIME/./}
+    return "$_oyster_status"
+}
+
+_oyster_bash_render() {
+    # Called inside command substitution, so traps stay local to this render.
+    # Readline will display any typeahead itself when it takes over the tty.
+    local saved
+    if [[ -t 0 ]] && saved=$(command stty -g 2>/dev/null); then
+        trap "command stty ${saved@Q} 2>/dev/null" EXIT
+        command stty -echo 2>/dev/null || :
+    fi
+    _oyster_render "$@"
+}
+
+_oyster_prompt() {
+    local ms=0 rest sgr pattern=$'\033''\[[0-9;:]*m'
+    if (( _oyster_start )); then
+        ms=$(( (_oyster_end - _oyster_start) / 1000 ))
+    fi
+    _oyster_start=0 _oyster_next=$HISTCMD
+    _oyster_raw=$(_oyster_bash_render "$_oyster_status" "$ms") || _oyster_raw='$ '
+    # Expand data once: paths containing $(...) or backslashes stay literal.
+    rest=$_oyster_raw _oyster_text=
+    while [[ $rest =~ $pattern ]]; do
+        sgr=${BASH_REMATCH[0]}
+        _oyster_text+=${rest%%"$sgr"*}$'\001'$sgr$'\002'
+        rest=${rest#*"$sgr"}
+    done
+    _oyster_text+=$rest
+    PS1='${_oyster_text}'
+}
+
+# PS0 runs once per submitted command. The empty slice sets the timer in
+# the parent shell without replacing a user's DEBUG trap.
+_oyster_empty=
+# shellcheck disable=SC2016 # Bash expands PS0 once the command has been read.
+PS0=${PS0-}'$(_oyster_before)${_oyster_empty:(_oyster_start=${EPOCHREALTIME/./}):0}'
+PROMPT_COMMAND=(_oyster_capture "${PROMPT_COMMAND[@]}" _oyster_prompt)

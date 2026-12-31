@@ -1,0 +1,60 @@
+namespace mux
+
+test "status clock pads midnight and rolls over at noon" {
+    assert clock_text(0) == "00:00"
+    assert clock_text(719) == "11:59"
+    assert clock_text(720) == "12:00"
+    assert clock_text(1439) == "23:59"
+}
+
+test "reverse selection highlights only selected columns and joins wrapped rows" {
+    let t = vt.Terminal.new(4,8)
+    t.feed_str("abcdefghijk\r\nmore")
+    t.set_selection(vt.Selection { anchor: vt.AbsPoint.new(2,1), focus: vt.AbsPoint.new(0,4), kind: .Char })
+    assert t.selected_text() == "efghijk\nmo"
+    assert render_row(t,0).contains("abcd\x1b[0;7mefgh")
+    assert render_row(t,2).contains("\x1b[0;7mmo\x1b[0mre")
+}
+
+test "terminal replies are consumed once and never rendered" {
+    let t = vt.Terminal.new(4,16)
+    t.feed_str("hi\x1b[6n")
+    let bell = false
+    assert replies(mut t, mut bell) == "\x1b[1;3R"
+    assert replies(mut t, mut bell) == ""
+    assert !bell
+    t.feed_str("\x07")
+    assert replies(mut t, mut bell) == ""
+    assert bell
+    assert !render_row(t,0).contains("[6n")
+}
+
+test "styles and wide glyphs stay on the row, clipboard requests stay local" {
+    let t = vt.Terminal.new(4,16)
+    t.feed_str("\x1b[38;2;1;2;3m界a\x1b]52;c;SGk=\x07")
+    let row = render_row(t,0)
+    assert row.contains("38;2;1;2;3m界a")
+    assert !row.contains("SGk=")
+    assert t.cursor().col == 3
+}
+
+test "application keyboard and mouse modes follow the active screen" {
+    let t = vt.Terminal.new(4,16)
+    t.feed_str("\x1b[?1h\x1b[?1006h\x1b[?1002h")
+    assert modes(t,false).contains("\x1b[?1h")
+    assert modes(t,false).contains("\x1b[?1006h")
+    assert modes(t,true).contains("\x1b[?1002h")
+    let idle = vt.Terminal.new(4,16)
+    assert modes(idle,true).contains("\x1b[?1006h\x1b[?1000h")
+    assert !modes(idle,false).contains("00h")
+}
+
+test "links survive rendering and close on their row" {
+    let t = vt.Terminal.new(4,16)
+    t.feed_str("a\x1b]8;id=x;https://e.com\x1b\\link\x1b]8;;\x1b\\b")
+    let row = render_row(t,0)
+    assert row.contains("a\x1b]8;id=x;https://e.com\x1b\\link\x1b]8;;\x1b\\b")
+    t.feed_str("\r\n\x1b]8;;https://f.com\x1b\\open")
+    assert render_row(t,1).contains("https://f.com\x1b\\open\x1b]8;;\x1b\\")
+    assert !render_row(t,2).contains("]8;")
+}

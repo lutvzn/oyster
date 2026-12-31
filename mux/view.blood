@@ -1,0 +1,188 @@
+namespace mux
+
+@derive(Copy)
+priv struct Area {
+    priv x: u64 = 1,
+    priv y: u64 = 1,
+    priv w: u64,
+    priv h: u64,
+}
+
+priv fn layout(mut s: Server) needs { Host } {
+    let full = Area { w: s.cols, h: s.rows }
+    for i in 0..s.panes.len() {
+        let p = locate(s,s.panes[i].parent)
+        let a = full
+        let ratio = s.panes[i].ratio
+        if s.panes[i].kind == "float" && s.cols >= 8 && s.rows >= 8 {
+            a.x += s.cols / 8
+            a.y += s.rows / 8
+            a.w -= 2 * (a.x - 1)
+            a.h -= 2 * (a.y - 1)
+        } else if p < i {
+            a = s.panes[p].area
+            if s.panes[i].kind == "right" && a.w >= 4 {
+                let w = 1 + (a.w - 3) * ratio / 100
+                s.panes[p].area.w = w
+                a.x += w + 1
+                a.w -= w + 1
+            } else if s.panes[i].kind == "down" && a.h >= 4 {
+                let h = 1 + (a.h - 3) * ratio / 100
+                s.panes[p].area.h = h
+                a.y += h + 1
+                a.h -= h + 1
+            }
+        }
+        s.panes[i].area = a
+    }
+    if s.zoom { s.panes[s.focus].area = full }
+    s.cx = std.num.min(s.cx,s.panes[s.focus].area.w-1)
+    s.cy = std.num.min(s.cy,s.panes[s.focus].area.h-1)
+    for i in 0..s.panes.len() {
+        let a = s.panes[i].area
+        if s.panes[i].term.rows() != a.h || s.panes[i].term.cols() != a.w {
+            s.panes[i].term.resize(a.h,a.w)
+            let max_rows = s.panes[i].lines + s.panes[i].term.rows()
+            s.panes[i].term.primary.pages.max_total_rows = max_rows
+            Host.resize(s.panes[i].id,a.h.to_i32(),a.w.to_i32())
+        }
+    }
+}
+
+priv fn visible(s: Server, i: u64) -> bool {
+    s.panes[i].tab == s.panes[s.focus].tab &&
+        (i == s.focus || (!s.zoom && s.panes[i].kind != "float"))
+}
+
+/// The pane drawn at a screen cell, or panes.len() for borders and the bar.
+/// A focused float is modal, so a stray click cannot hide it.
+priv fn pane_at(s: Server, x: u64, y: u64) -> u64 {
+    let modal = s.zoom || s.panes[s.focus].kind == "float"
+    for i in 0..s.panes.len() {
+        if !visible(s,i) || (modal && i != s.focus) { continue }
+        let a = s.panes[i].area
+        if x >= a.x && y >= a.y && x < a.x+a.w && y < a.y+a.h { return i }
+    }
+    s.panes.len()
+}
+
+/// One entry per tab: its name, or the program in its first pane.
+priv fn tabs(s: Server) -> str {
+    let out = ""
+    for root in s.panes {
+        if root.id != root.tab { continue }
+        let name = if root.title.is_empty() { root.profile } else { root.title }
+        let bell = false
+        for p in s.panes { if p.tab == root.id && p.bell { bell = true } }
+        if root.id == s.panes[s.focus].tab { out.push("\x1b[1;4m") }
+        if safe_cluster(name) { out.push(" $name${if bell { "!" } else { "" }} ") }
+        out.push("\x1b[22;24m")
+    }
+    out
+}
+
+priv fn pos(y: u64, x: u64) -> str { "\x1b[${y};${x}H" }
+
+priv fn digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn clock_text(minute: u64) -> str {
+    "${digits(minute/60)}:${digits(minute%60)}"
+}
+
+priv fn clock_visible(s: Server) -> bool {
+    s.config.len() >= 6 && s.cols >= 7 && s.choices.is_empty() && !s.copy && s.ask.is_empty() &&
+        s.notice.is_empty() && s.confirm.is_empty()
+}
+
+priv fn clock_field(s: Server) -> str {
+    let profile = s.panes[s.focus].profile
+    let label = if safe_cluster(profile) && s.cols >= profile.len()+10 { " $profile " } else { "" }
+    "${pos(s.rows+1,s.cols-5-label.len())}\x1b[0;${s.config[4]};${s.config[3]}m${label} ${clock_text(s.minute)}\x1b[0m"
+}
+
+priv fn draw_clock(s: Server) needs { Host } {
+    if !clock_visible(s) { return }
+    let out = "\x1b7\x1b[?7l${clock_field(s)}\x1b[?7h\x1b8"
+    Host.frame(out[0..out.len()])
+}
+
+priv fn draw(mut s: Server) needs { Host } {
+    let out = "\x1b[?25l\x1b[?7l"
+    if !s.choices.is_empty() {
+        if s.redraw {
+            draw_tree(s,mut out)
+            Host.frame(out[0..out.len()])
+            s.redraw = false
+        }
+        return
+    }
+    if s.redraw { out.push("\x1b[0m\x1b[2J") }
+    // A pane being shown has been seen, so clear its marker before the bar.
+    for i in 0..s.panes.len() { if visible(s,i) { s.panes[i].bell = false } }
+    let shade = if s.config.len() >= 6 { "\x1b[${s.config[3]}m" } else { "" }
+    for i in 0..s.panes.len() {
+        if !visible(s,i) { continue }
+        let a = s.panes[i].area
+        let floating = s.panes[i].kind == "float"
+        if s.redraw || floating {
+            out.push(shade)
+            if a.x > 1 {
+                for y in a.y..a.y+a.h {
+                    out.push(pos(y,a.x-1))
+                    out.push("│")
+                    if floating { out.push(pos(y,a.x+a.w)); out.push("│") }
+                }
+            }
+            if a.y > 1 {
+                out.push(pos(a.y-1,a.x))
+                for _j in 0..a.w { out.push("─") }
+                if floating && a.x > 1 {
+                    out.push(pos(a.y-1,a.x-1)); out.push("┌")
+                    out.push(pos(a.y-1,a.x+a.w)); out.push("┐")
+                    out.push(pos(a.y+a.h,a.x-1)); out.push("└")
+                    for _j in 0..a.w { out.push("─") }
+                    out.push("┘")
+                }
+            }
+        }
+        for y in 0..a.h {
+            if s.redraw || floating || s.panes[i].term.is_dirty(y) {
+                out.push(pos(a.y+y,a.x))
+                out.push(render_row(s.panes[i].term,y))
+            }
+        }
+        s.panes[i].term.clear_dirty()
+    }
+    if s.redraw && s.config.len() >= 6 {
+        out.push(pos(s.rows+1,1))
+        out.push("\x1b[0;${s.config[4]}m\x1b[K")
+        out.push(shade)
+        if !s.ask.is_empty() {
+            let text = std.text.from_utf8_lossy(s.typed.view_of())
+            out.push(if s.ask == "search" { " Search: " } else { " Tab name: " })
+            if safe_cluster(text) { out.push(text) }
+        } else if s.notice.len() > 0 {
+            if safe_cluster(s.notice) { out.push(s.notice) }
+        } else if s.copy {
+            out.push(" Copy: hjkl move  Space select  Enter copy  / search  n/N older/newer  q cancel ")
+        } else if s.confirm.len() > 0 {
+            if safe_cluster(s.confirm) { out.push(s.confirm) }
+        } else {
+            if safe_cluster(s.config[2]) { out.push(s.config[2]) }
+            out.push(tabs(s))
+            if clock_visible(s) { out.push(clock_field(s)) }
+        }
+    }
+    let p = s.panes[s.focus]
+    let cursor = p.term.cursor()
+    out.push("\x1b[0m\x1b[?7h")
+    if s.copy {
+        out.push(pos(p.area.y+s.cy,p.area.x+s.cx))
+        out.push("\x1b[?25h")
+    } else {
+        out.push(pos(p.area.y+cursor.row,p.area.x+cursor.col))
+        out.push(modes(p.term,setting(s,"mouse") != "off"))
+    }
+    Host.frame(out[0..out.len()])
+    s.redraw = false
+}

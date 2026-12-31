@@ -1,0 +1,359 @@
+namespace mux
+
+priv shareable extern service Host {
+    priv fn start(args: [u8]) -> i32 = "oy_start";
+    priv fn next(mut buf: [u8], mut source: i32) -> i32 = "oy_next";
+    priv fn reply(code: i32, data: [u8]) = "oy_reply";
+    priv fn spawn(args: [u8], rows: i32, cols: i32) -> i32 = "oy_spawn";
+    priv fn resize(id: i32, rows: i32, cols: i32) = "oy_resize";
+    priv fn write(id: i32, data: [u8]) = "oy_write";
+    priv fn tell(client: i32, data: [u8]) -> i32 = "oy_tell";
+    priv fn save(path: [u8], data: [u8]) = "oy_save";
+    priv fn forget(path: [u8], asked: i32) = "oy_forget";
+    priv fn typeahead(id: i32) = "oy_typeahead";
+    priv fn frame(data: [u8]) = "oy_frame";
+    priv fn close(id: i32) = "oy_close";
+    priv fn cwd(id: i32, mut buf: [u8]) -> i32 = "oy_cwd";
+    priv fn pid(id: i32) -> i32 = "oy_pid";
+    priv fn clock() -> i32 = "oy_clock";
+    priv fn visit(client: i32, name: [u8], pane: i32) -> i32 = "oy_visit";
+}
+
+priv struct Pane {
+    priv id: i32,
+    priv profile: str,
+    priv kind: str,
+    priv parent: i32,
+    priv ratio: u64,
+    priv lines: u64,
+    priv popup: bool = false,
+    priv bash_prompt: bool = false,
+    priv tab: i32,
+    priv title: str = "", // tab name, kept on the tab's first pane
+    priv bell: bool = false,
+    priv area: Area,
+    priv term: vt.Terminal,
+}
+
+priv struct Server {
+    priv panes: Vec<Pane> = [],
+    priv focus: u64 = 0,
+    priv rows: u64 = 23,
+    priv cols: u64 = 80,
+    priv dir: str = "",
+    priv config: Vec<str> = [],
+    priv prefix: u8 = 7,
+    priv pending: i32 = 0,
+    priv paste: i32 = 0,
+    priv confirm: str = "",
+    priv notice: str = "",
+    priv copy: bool = false,
+    priv cx: u64 = 0,
+    priv cy: u64 = 0,
+    priv ask: str = "", // open text prompt: "search" or "rename"
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new(),
+    priv query: str = "",
+    priv clipboard: str = "",
+    priv choices: Vec<Choice> = [],
+    priv choice: u64 = 0,
+    priv minute: u64 = 0,
+    priv zoom: bool = false,
+    priv redraw: bool = true,
+    priv changed: bool = false,
+    priv saved: str = "",
+    priv save_now: bool = false,
+    priv quit: bool = false,
+}
+
+priv fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+priv fn locate(s: Server, id: i32) -> u64 {
+    for i in 0..s.panes.len() { if s.panes[i].id == id { return i } }
+    s.panes.len()
+}
+
+priv fn answer(code: i32, msg: str) needs { Host } {
+    Host.reply(code, msg[0..msg.len()])
+}
+
+priv fn send(id: i32, msg: str) needs { Host } {
+    Host.write(id, msg[0..msg.len()])
+}
+
+/// Optional settings follow the key bindings as extra name/value pairs.
+priv fn setting(s: Server, name: str) -> str {
+    let i = 6u64
+    while i+1 < s.config.len() {
+        if s.config[i] == name { return s.config[i+1].clone() }
+        i += 2
+    }
+    ""
+}
+
+priv fn autosave(mut s: Server) needs { Host } {
+    let path = setting(s,"autosave")
+    if path.is_empty() || s.panes.is_empty() { return }
+    let now = records(s)
+    if now == s.saved { return }
+    Host.save(path[0..path.len()],now[0..now.len()])
+    s.saved = move now
+}
+
+priv fn rename(mut s: Server, at: u64, name: str) -> bool {
+    if name.len() > 64 || (!name.is_empty() && !safe_cluster(name)) { return false }
+    let root = locate(s,s.panes[at].tab)
+    if root >= s.panes.len() { return false }
+    s.panes[root].title = name.clone()
+    s.redraw = true
+    s.save_now = true
+    true
+}
+
+priv fn records(s: Server) -> str needs { Host } {
+    let out = ""
+    let buf: Vec<u8> = []
+    for _i in 0..4096 { buf.push(0) }
+    let focused = if s.panes[s.focus].popup { s.panes[s.focus].parent } else { s.panes[s.focus].id }
+    for i in 0..s.panes.len() {
+        let p = s.panes[i]
+        if p.popup { continue }
+        let n = Host.cwd(p.id, mut buf)
+        let cwd = if n > 0 { std.text.from_utf8_lossy(buf[0..n.to_u64()]) } else { "/" }
+        let active = if p.id == focused { "1" } else { "0" }
+        out.push("${p.id}\t${p.profile}\t$cwd\t$active\t${p.kind}\t${p.parent}\t${p.ratio}\t${p.title}\n")
+    }
+    out
+}
+
+priv fn spawn(mut s: Server, kind: str, profile: str, target: i32, ratio: u64, lines: u64, args: str) -> i32 needs { Host } {
+    let tab = 0i32
+    let parent = 0i32
+    if kind != "window" {
+        let at = if target == 0 { s.focus } else { locate(s, target) }
+        if at < s.panes.len() && s.panes[at].popup { at = locate(s,s.panes[at].parent) }
+        if at >= s.panes.len() { return -1 }
+        tab = s.panes[at].tab
+        parent = s.panes[at].id
+    }
+    let id = Host.spawn(args[0..args.len()], s.rows.to_i32(), s.cols.to_i32())
+    if id < 0 { return -1 }
+    if tab == 0 { tab = id }
+    let cfg = vt.Config.new(s.rows, s.cols)
+    let limit = std.num.min(lines,1000000u64)
+    cfg.scrollback = .Lines(limit)
+    let term = vt.Terminal.with_config(cfg)
+    term.primary.pages.max_total_rows = limit + term.rows()
+    s.focus = s.panes.len()
+    s.panes.push(Pane { id, profile: profile.clone(), kind: kind.clone(), parent, ratio, tab,
+        bash_prompt: args.contains("\x00bash\x00--rcfile\x00") && args.contains("/integrations/bashrc\x00-i"),
+        lines: limit, area: Area { w: s.cols, h: s.rows }, term: move term })
+    s.zoom = false
+    s.redraw = true
+    s.save_now = true
+    id
+}
+
+priv fn remove(mut s: Server, at: u64) {
+    let old = s.panes[at].id
+    let next = s.panes[at].parent
+    let selected = s.panes[s.focus].id
+    let replacement = 0i32
+    for i in 0..s.panes.len() {
+        if s.panes[i].parent != old { continue }
+        if replacement == 0 {
+            replacement = s.panes[i].id
+            let kind = s.panes[at].kind.clone()
+            let ratio = s.panes[at].ratio
+            s.panes[i].kind = move kind
+            s.panes[i].ratio = ratio
+            s.panes[i].parent = next
+            if s.panes[at].tab == old {
+                let title = s.panes[at].title.clone()
+                s.panes[i].title = move title
+            }
+        } else { s.panes[i].parent = replacement }
+    }
+    for i in 0..s.panes.len() {
+        if s.panes[i].tab == old { s.panes[i].tab = replacement }
+    }
+    try { let _ = s.panes.remove(at)? } catch { std.NotFound { .. } => { return } }
+    if s.panes.is_empty() { s.quit = true; return }
+    let pick = if selected != old { selected } else if next > 0 { next } else { replacement }
+    s.focus = locate(s, pick)
+    if s.focus >= s.panes.len() { s.focus = s.panes.len() - 1 }
+    s.zoom = false
+    s.redraw = true
+}
+
+priv fn request(mut s: Server, data: str) needs { Host } {
+    let a = data.split("\x00")
+    let op = a[0].clone()
+    if op == "spawn" && a.len() >= 9 {
+        let count = 0u64
+        for p in s.panes { if !p.popup { count += 1 } }
+        if count >= number(a[7]) || count >= 128 { answer(1,"pane limit"); return }
+        if a[1] == "session" && count > 0 { answer(1,"workspace already running"); return }
+        let kind = if a[1] == "session" { "window" } else { a[1].clone() }
+        if s.panes.is_empty() { s.dir = a[3].clone() }
+        let args = a[3].clone()
+        for i in 8..a.len() { args.push("\x00"); args.push(a[i]) }
+        let ratio = number(a[5])
+        if ratio < 10 || ratio > 90 { answer(1,"bad ratio"); return }
+        let id = spawn(mut s, kind, a[2], number(a[4]).to_i32(), ratio, number(a[6]), args)
+        if id < 0 { answer(1,"spawn failed") } else { answer(0,"$id") }
+        return
+    }
+    if s.panes.is_empty() { answer(1,"no panes"); return }
+    if op == "panes" { answer(0,records(s)); return }
+    if op == "choices" && a.len() == 2 {
+        open_tree(mut s,a[1])
+        answer(0,"")
+        return
+    }
+    if op == "capture" || op == "stats" || op == "write" || op == "close" {
+        let i = if a.len() > 1 { locate(s,number(a[1]).to_i32()) } else { s.focus }
+        if i >= s.panes.len() { answer(1,"missing pane"); return }
+        let id = s.panes[i].id
+        if op == "capture" {
+            let out = ""
+            for y in 0..s.panes[i].term.rows() {
+                out.push(s.panes[i].term.row_text(y))
+                out.push("\n")
+            }
+            answer(0,out)
+        } else if op == "stats" {
+            answer(0,"${Host.pid(0)} $id ${Host.pid(id)} ${s.panes[i].term.scrollback_len()}")
+        } else if op == "write" && a.len() == 3 {
+            send(id,a[2])
+            answer(0,"")
+        } else if op == "close" {
+            Host.close(id)
+            remove(mut s,i)
+            answer(0,"")
+        } else { answer(1,"missing input") }
+        return
+    }
+    if op == "label" && s.config.len() >= 6 { answer(0,s.config[2]); return }
+    if op == "prefix" {
+        let label = std.bytes.Bytes.new()
+        label.push_str("C-")
+        label.push_byte(s.prefix+96)
+        answer(0,label.into_str() ?? "")
+        return
+    }
+    if op == "dir" { answer(0,s.dir); return }
+    if op == "attach" || op == "visit" {
+        if op == "visit" && a.len() == 2 {
+            let at = locate(s,number(a[1]).to_i32())
+            if at < s.panes.len() { s.focus = at; s.zoom = false }
+            else { s.notice = "Pane closed" }
+        }
+        s.redraw = true
+        answer(2,"")
+        return
+    }
+    if op == "quit" { s.quit = true }
+    else if op == "detach" { Host.close(0) }
+    else if op == "configure" && a.len() >= 6 {
+        s.prefix = number(a[1]).to_u8()
+        s.config = move a
+        s.redraw = true
+        s.save_now = true
+    } else if op == "focus" && a.len() == 2 {
+        let at = locate(s,number(a[1]).to_i32())
+        if at >= s.panes.len() { answer(1,"unknown pane"); return }
+        s.focus = at
+        s.zoom = false
+        s.redraw = true
+    } else if op == "rename" && (a.len() == 2 || a.len() == 3) {
+        let at = if a.len() == 3 { locate(s,number(a[2]).to_i32()) } else { s.focus }
+        if at >= s.panes.len() { answer(1,"unknown pane"); return }
+        if !rename(mut s,at,a[1]) { answer(1,"tab names are up to 64 bytes without control characters"); return }
+    } else if op == "send" && a.len() == 2 {
+        let p = s.panes[s.focus]
+        send(if p.popup { p.parent } else { p.id },a[1])
+    } else if op == "notify" && a.len() == 2 {
+        s.notice = a[1].clone()
+        s.redraw = true
+    } else if op == "bar" && a.len() == 2 && s.config.len() >= 6 {
+        s.config[2] = a[1].clone()
+        s.redraw = true
+    } else if op != "exists" { answer(1,"unknown request"); return }
+    answer(0,"")
+}
+
+priv fn serve() needs { Host } {
+    let s = Server { minute: Host.clock().to_u64() }
+    let buf: Vec<u8> = []
+    for _i in 0..131072 { buf.push(0) }
+    let ended = false
+    while !s.quit {
+        let source = 0i32
+        let n = Host.next(mut buf,mut source)
+        if n == -2 {
+            s.minute = Host.clock().to_u64()
+            if !s.panes.is_empty() { draw_clock(s); autosave(mut s) }
+            continue
+        }
+        if n < 0 { break }
+        let old = if s.panes.is_empty() { 0i32 } else { s.panes[s.focus].id }
+        s.changed = false
+        if source > 0 {
+            let at = locate(s,source)
+            if at >= s.panes.len() { continue }
+            if n == 0 { remove(mut s,at) }
+            else {
+                let was_alt = s.panes[at].term.is_alt_screen()
+                s.panes[at].term.feed(buf[0..n.to_u64()])
+                if was_alt && s.panes[at].bash_prompt && !s.panes[at].term.is_alt_screen() {
+                    Host.typeahead(source)
+                }
+                let bell = false
+                let response = replies(mut s.panes[at].term, mut bell)
+                if bell {
+                    Host.frame("\x07"[0..1])
+                    if !s.panes[at].bell && !visible(s,at) {
+                        s.panes[at].bell = true
+                        s.redraw = true
+                    }
+                }
+                if response.len() > 0 { send(source,response) }
+                s.changed = s.panes[at].tab == s.panes[s.focus].tab
+            }
+        } else if source == 0 {
+            request(mut s,std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+        } else if n > 1 && !s.panes.is_empty() {
+            input(mut s,source,buf[0..n.to_u64()])
+        }
+        if s.quit || s.panes.is_empty() { ended = true; break }
+        if old != s.panes[s.focus].id && s.config.len() >= 6 {
+            let previous = locate(s,old)
+            if previous < s.panes.len() && s.copy {
+                s.panes[previous].term.clear_selection()
+                s.panes[previous].term.scroll(.Bottom)
+            }
+            s.copy = false
+            s.ask = ""
+            s.confirm = ""
+            if s.config.contains("refresh") { invoke(mut s,"refreshbar") }
+        }
+        if s.redraw { layout(mut s) }
+        if s.changed || s.redraw { draw(mut s) }
+        if s.save_now { s.save_now = false; autosave(mut s) }
+    }
+    if ended {
+        let path = setting(s,"autosave")
+        Host.forget(path[0..path.len()],if s.quit && !s.panes.is_empty() { 1 } else { 0 })
+    }
+    Host.close(-1)
+}
+
+pub fn main() -> u8 {
+    provide { Host, std.sys.Host } {
+        let args = std.os.args()
+        let data = std.text.join(args, "\x00")
+        let code = Host.start(data[0..data.len()])
+        if code == 2 { serve(); return 0 }
+        code.to_u8()
+    }
+}

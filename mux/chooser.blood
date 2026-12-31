@@ -1,0 +1,66 @@
+namespace mux
+
+priv struct Choice {
+    priv workspace: str,
+    priv pane: i32,
+    priv label: str,
+    priv active: bool,
+}
+
+priv fn open_tree(mut s: Server, rows: str) {
+    s.choices = []
+    s.choice = 0
+    for line in rows.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 6 { continue }
+        let active = fields[5] == "1"
+        let id = number(fields[1])
+        if id == 0 || id > 191 { continue }
+        let branch = if fields[4] == "window" { "├─" } else { "│   └─" }
+        let label = "${fields[0]}  $branch tab ${fields[2]}  pane $id  ${fields[3]} (${fields[4]})${if fields.len() > 6 { "  ${fields[6]}" } else { "" }}"
+        if !safe_cluster(label) { continue }
+        if active { s.choice = s.choices.len() }
+        s.choices.push(Choice { workspace: fields[0].clone(), pane: id.to_i32(), label: move label, active })
+    }
+    s.redraw = true
+}
+
+priv fn tree_key(mut s: Server, source: i32, b: u8) needs { Host } {
+    let n = s.choices.len()
+    if b == 'k' { s.choice = (s.choice+n-1)%n }
+    else if b == 'j' { s.choice = (s.choice+1)%n }
+    else if b == 13 || b == 10 {
+        let item = s.choices[s.choice]
+        let local = false
+        for row in s.choices {
+            if row.active && row.workspace == item.workspace { local = true }
+        }
+        if local {
+            let at = locate(s,item.pane)
+            if at < s.panes.len() { s.focus = at; s.zoom = false }
+            else { s.notice = "Pane closed" }
+        } else if Host.visit(-source,item.workspace[0..item.workspace.len()],item.pane) == 0 {
+            s.notice = "Workspace unavailable"
+        }
+        s.choices = []
+    } else if b == 27 || b == 'q' || b == 3 { s.choices = [] }
+    s.redraw = true
+}
+
+priv fn draw_tree(s: Server, mut out: str) {
+    out.push("\x1b[0m\x1b[2J\x1b[H\x1b[1m Workspaces  /  tabs  /  panes\x1b[0m")
+    let rows = if s.rows > 1 { s.rows-1 } else { 1u64 }
+    let top = if s.rows > 1 { 2u64 } else { 1u64 }
+    let start = if s.choice >= rows { s.choice+1-rows } else { 0u64 }
+    for i in start..std.num.min(start+rows,s.choices.len()) {
+        out.push(pos(top+i-start,1))
+        if i == s.choice { out.push("\x1b[7m") }
+        out.push(if s.choices[i].active { " * " } else { "   " })
+        out.push(s.choices[i].label)
+        out.push("\x1b[K\x1b[0m")
+    }
+    out.push(pos(s.rows+1,1))
+    out.push(" ↑ ↓ choose   Enter switch   Esc cancel \x1b[?7h")
+    out.push(pos(top+s.choice-start,1))
+    out.push("\x1b[?25h")
+}

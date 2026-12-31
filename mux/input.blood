@@ -1,0 +1,375 @@
+namespace mux
+
+priv fn invoke(mut s: Server, action: str) needs { Host } {
+    let args = "${s.dir}\x00${s.config[5]}"
+    for word in action.split(" ") { args.push("\x00"); args.push(word) }
+    if action == "console" || action == "palette" || action == "history" {
+        if !s.panes[s.focus].popup && spawn(mut s,"float",action,0,50,1000,args) > 0 {
+            s.panes[s.focus].popup = true
+        }
+    } else { let _ = Host.spawn(args[0..args.len()],0,0) }
+}
+
+/// Send typed bytes to the focused pane, leaving any wheel scrollback first.
+priv fn type_in(mut s: Server, data: [u8]) needs { Host } {
+    if s.panes[s.focus].term.viewport_offset() > 0 {
+        s.panes[s.focus].term.scroll(.Bottom)
+        s.changed = true
+    }
+    Host.write(s.panes[s.focus].id,data)
+}
+
+priv fn open_ask(mut s: Server, kind: str) {
+    s.ask = kind.clone()
+    s.typed.clear()
+    s.redraw = true
+}
+
+priv fn ask_key(mut s: Server, b: u8) {
+    s.redraw = true
+    if b == 27 || b == 3 { s.ask = "" }
+    else if b == 13 || b == 10 {
+        let text = std.text.from_utf8_lossy(s.typed.view_of())
+        let search = s.ask == "search"
+        s.ask = ""
+        if search { s.query = move text; find(mut s,true,true); extend(mut s) }
+        else { let _ = rename(mut s,s.focus,text) }
+    } else if b == 127 || b == 8 {
+        // Drop UTF-8 continuation bytes along with their first byte.
+        while s.typed.len() > 0 {
+            let last = s.typed.byte(s.typed.len()-1)
+            s.typed.truncate(s.typed.len()-1)
+            if last < 128 || last >= 192 { break }
+        }
+    } else if b >= 32 && s.typed.len() < (if s.ask == "search" { 128u64 } else { 64u64 }) { s.typed.push_byte(b) }
+}
+
+/// Move the copy cursor to the nearest match on the older or newer side.
+priv fn find(mut s: Server, older: bool, here: bool) {
+    if s.query.is_empty() { return }
+    let f = s.focus
+    let from = copy_point(s)
+    let hits = s.panes[f].term.find_all(s.query)
+    let best = hits.len()
+    for i in 0..hits.len() {
+        let h = hits[i]
+        let same = h.abs_row == from.abs_row && h.start_col == from.col
+        let before = h.abs_row < from.abs_row || (h.abs_row == from.abs_row && h.start_col < from.col)
+        if older && (before || (here && same)) { best = i }
+        if !older && !before && !same { best = i; break }
+    }
+    if best == hits.len() {
+        s.notice = if hits.is_empty() { " No match " } else if older { " No older match " } else { " No newer match " }
+        return
+    }
+    let row = hits[best].abs_row
+    let sb = s.panes[f].term.scrollback_len()
+    let top = sb-s.panes[f].term.viewport_offset()
+    if row < top || row >= top+s.panes[f].term.rows() {
+        s.panes[f].term.scroll(.Bottom)
+        if row < sb { s.panes[f].term.scroll(.Delta((sb-row).to_i64())) }
+    }
+    s.cy = row-(sb-s.panes[f].term.viewport_offset())
+    s.cx = hits[best].start_col
+}
+
+/// OSC 52 goes only to the client that copied. Programs in panes cannot reach
+/// this: their own requests are still discarded.
+priv fn offer(mut s: Server, source: i32) needs { Host } {
+    if s.clipboard.is_empty() { return }
+    let sent = 0i32
+    // Base64 of this much, plus the wrapper, fits in one packet.
+    if s.clipboard.len() <= 96000 {
+        let out = "\x1b]52;c;${std.enc.base64_str(s.clipboard[0..s.clipboard.len()],.Standard)}\x07"
+        sent = Host.tell(-source,out[0..out.len()])
+    }
+    if sent == 0 { s.notice = " Copied for prefix ] only: too large for the system clipboard " }
+}
+
+priv fn key(mut s: Server, source: i32, k: str) needs { Host } {
+    let i = 6u64
+    while i+1 < s.config.len() {
+        if k == s.config[i] {
+            let action = s.config[i+1].clone()
+            invoke(mut s,action)
+            return
+        }
+        i += 2
+    }
+    if k == "d" { Host.close(-source); return }
+    if k == "[" {
+        s.copy = true
+        let cursor = s.panes[s.focus].term.cursor()
+        s.cx = cursor.col
+        s.cy = cursor.row
+    }
+    if k == "]" {
+        let bytes = s.panes[s.focus].term.encode_paste(s.clipboard)
+        type_in(mut s,bytes.view_of())
+    }
+    if k == "," { open_ask(mut s,"rename") }
+    if k == "w" { invoke(mut s,"choices"); return }
+    if k == "z" { s.zoom = !s.zoom }
+    if k == "q" { s.confirm = "Close workspace? (y/n)" }
+    if k == "x" { s.confirm = "Close pane? (y/n)" }
+    if k == "n" || k == "p" {
+        let n = s.panes.len()
+        let at = s.focus
+        for _j in 0..n {
+            at = (at + (if k == "p" { n-1 } else { 1 })) % n
+            if s.panes[at].tab != s.panes[s.focus].tab { s.focus = at; break }
+        }
+        s.zoom = false
+    }
+    s.redraw = true
+}
+
+priv fn arrow(mut s: Server, b: u8, resize: bool) {
+    let horizontal = b == 'C' || b == 'D'
+    let positive = b == 'C' || b == 'B'
+    let cur = s.panes[s.focus].area
+    let tab = s.panes[s.focus].tab
+    for i in 0..s.panes.len() {
+        if s.panes[i].tab != tab || i == s.focus { continue }
+        let a = s.panes[i].area
+        let neighbor = if horizontal {
+            a.y < cur.y+cur.h && cur.y < a.y+a.h &&
+                (if positive { a.x == cur.x+cur.w+1 } else { cur.x == a.x+a.w+1 })
+        } else {
+            a.x < cur.x+cur.w && cur.x < a.x+a.w &&
+                (if positive { a.y == cur.y+cur.h+1 } else { cur.y == a.y+a.h+1 })
+        }
+        if !neighbor { continue }
+        if !resize { s.focus = i; break }
+        let at = if positive { i } else { s.focus }
+        let ratio = s.panes[at].ratio
+        if positive && ratio <= 85 { s.panes[at].ratio += 5 }
+        if !positive && ratio >= 15 { s.panes[at].ratio -= 5 }
+        break
+    }
+    s.redraw = true
+}
+
+priv fn copy_key(mut s: Server, source: i32, b: u8) needs { Host } {
+    let f = s.focus
+    s.redraw = true
+    let rows = s.panes[f].term.rows()
+    let cols = s.panes[f].term.cols()
+    if b == '/' { open_ask(mut s,"search") }
+    else if b == 'n' || b == 'N' { find(mut s,b == 'n',false) }
+    else if b == 'k' {
+        if s.cy > 0 { s.cy -= 1 } else { s.panes[f].term.scroll(.Delta(1)) }
+    } else if b == 'j' {
+        if s.cy+1 < rows { s.cy += 1 } else { s.panes[f].term.scroll(.Delta(-1)) }
+    } else if b == 'h' && s.cx > 0 { s.cx -= 1 }
+    else if b == 'l' && s.cx+1 < cols { s.cx += 1 }
+    else if b == '0' { s.cx = 0 }
+    else if b == 36 { s.cx = cols-1 }
+    else if b == 2 { s.panes[f].term.scroll(.PageUp) }
+    else if b == 6 { s.panes[f].term.scroll(.PageDown) }
+    else if b == 'g' { s.panes[f].term.scroll(.Top); s.cy = 0 }
+    else if b == 'G' { s.panes[f].term.scroll(.Bottom); s.cy = rows-1 }
+    else if b == 'v' || b == ' ' || b == 'V' {
+        let pt = copy_point(s)
+        let kind = if b == 'V' { vt.SelectionKind.Line } else { vt.SelectionKind.Char }
+        s.panes[f].term.set_selection(vt.Selection { anchor: pt, focus: pt, kind })
+    } else if b == 'y' || b == 13 || b == 'q' || b == 27 || b == 3 {
+        if b == 'y' || b == 13 {
+            s.clipboard = if s.panes[f].term.selection() is .Some(_) {
+                s.panes[f].term.selected_text()
+            } else { s.panes[f].term.row_text(s.cy) }
+            offer(mut s,source)
+        }
+        s.panes[f].term.clear_selection()
+        s.panes[f].term.scroll(.Bottom)
+        s.copy = false
+    }
+    extend(mut s)
+}
+
+/// Stretch an active selection to the copy cursor.
+priv fn extend(mut s: Server) {
+    if s.panes[s.focus].term.selection() is .Some(sel) {
+        let pt = copy_point(s)
+        s.panes[s.focus].term.set_selection(vt.Selection { anchor: sel.anchor, focus: pt, kind: sel.kind })
+    }
+}
+
+priv fn copy_point(s: Server) -> vt.AbsPoint {
+    let t = s.panes[s.focus].term
+    vt.AbsPoint.new(t.scrollback_len()-t.viewport_offset()+s.cy,s.cx)
+}
+
+/// Handle one SGR report: wheel scrolls the pane under the pointer, a press
+/// focuses it, and programs that asked for the mouse get their own encoding.
+priv fn mouse(mut s: Server, source: i32, packet: str, end: u8) needs { Host } {
+    let parts = packet.split(";")
+    if parts.len() != 3 { return }
+    let code = number(parts[0])
+    let wheel = (code & 64) != 0
+    let press = end == 'M' && (code & 32) == 0
+    if !s.choices.is_empty() {
+        if wheel { tree_key(mut s,source,if (code & 1) == 0 { 'k' } else { 'j' }) }
+        return
+    }
+    if !s.ask.is_empty() || s.confirm.len() > 0 { return }
+    let x = number(parts[1])
+    let y = number(parts[2])
+    let at = pane_at(s,x,y)
+    if at >= s.panes.len() { return }
+    if press && !wheel && at != s.focus { s.focus = at; s.redraw = true }
+    // Drags and releases belong to the pane that received the press.
+    if !wheel && at != s.focus { return }
+    let copying = s.copy && at == s.focus
+    let m = s.panes[at].term.modes()
+    let up = (code & 3) == 0
+    if wheel && (code & 2) == 0 && (copying || m.mouse_tracking is .None) {
+        if s.panes[at].term.is_alt_screen() {
+            // Full-screen programs without mouse support get arrow keys.
+            if copying || !m.alt_scroll { return }
+            let arrow = "${if m.app_cursor { "\x1bO" } else { "\x1b[" }}${if up { "A" } else { "B" }}"
+            for _i in 0..3 { send(s.panes[at].id,arrow) }
+            return
+        }
+        s.panes[at].term.scroll(.Delta(if up { 3i64 } else { -3i64 }))
+        s.changed = true
+        if copying { extend(mut s) }
+        return
+    }
+    if copying || m.mouse_tracking is .None { return }
+    let button = match code & 195 {
+        0 => vt.MouseButton.Left,
+        1 => vt.MouseButton.Middle,
+        2 => vt.MouseButton.Right,
+        3 => vt.MouseButton.None,
+        64 => vt.MouseButton.WheelUp,
+        65 => vt.MouseButton.WheelDown,
+        66 => vt.MouseButton.WheelLeft,
+        67 => vt.MouseButton.WheelRight,
+        n => vt.MouseButton.Extra((n & 3).to_u8()),
+    }
+    let bytes = s.panes[at].term.encode_mouse(vt.MouseEvent {
+        button,
+        action: if end == 'm' { .Release } else if press { .Press } else { .Move },
+        mods: vt.KeyMods { shift: (code & 4) != 0, alt: (code & 8) != 0, ctrl: (code & 16) != 0 },
+        col: x-s.panes[at].area.x,
+        row: y-s.panes[at].area.y,
+    })
+    Host.write(s.panes[at].id,bytes.view_of())
+}
+
+priv fn input(mut s: Server, source: i32, data: [u8]) needs { Host } {
+    if data[0] == 'R' {
+        let size = std.text.from_utf8_lossy(data[1..data.len()]).split(" ")
+        if size.len() != 2 { return }
+        let r = number(size[0])
+        let c = number(size[1])
+        if r >= 2 && r <= 512 && c >= 2 && c <= 1024 {
+            s.rows = r-1
+            s.cols = c
+            s.redraw = true
+        }
+        return
+    }
+    let i = 1u64
+    if s.notice.len() > 0 { s.notice = ""; s.redraw = true }
+    while i < data.len() {
+        let id = s.panes[s.focus].id
+        let b = data[i]
+        if b == 27 && i+3 <= data.len() && s.paste != source {
+            let lead = data[i+1]
+            if s.ask.is_empty() && (s.copy || !s.choices.is_empty()) && (lead == '[' || lead == 'O') {
+                let code = data[i+2]
+                if code >= 'A' && code <= 'D' {
+                    let motion = "kjlh".byte((code-'A').to_u64())
+                    if s.copy { copy_key(mut s,source,motion) } else { tree_key(mut s,source,motion) }
+                    i += 3
+                    continue
+                }
+                if s.copy && i+4 <= data.len() && data[i+3] == '~' && (code == '5' || code == '6') {
+                    copy_key(mut s,source,if code == '5' { 2u8 } else { 6u8 })
+                    i += 4
+                    continue
+                }
+            }
+            if (lead == '[' || lead == 'O') && data[i+2] == '<' {
+                let j = i+3
+                while j < data.len() && data[j] != 'M' && data[j] != 'm' { j += 1 }
+                if j < data.len() {
+                    mouse(mut s,source,std.text.from_utf8_lossy(data[i+3..j]),data[j])
+                    i = j+1
+                    continue
+                }
+            }
+            if s.pending == source && (lead == '[' || lead == 'O') {
+                let alt = i+6 <= data.len() && data[i+2] == '1' && data[i+3] == ';' && data[i+4] == '3'
+                let last = if alt { i+5 } else { i+2 }
+                if data[last] >= 'A' && data[last] <= 'D' {
+                    arrow(mut s,data[last],alt)
+                    s.pending = 0
+                    i = last+1
+                    continue
+                }
+            }
+        }
+        if b == 27 && i+6 <= data.len() {
+            let seq = std.text.from_utf8_lossy(data[i..i+6])
+            if seq == "\x1b[200~" || seq == "\x1b[201~" {
+                s.paste = if seq.byte(4) == '0' { source } else { 0 }
+                if s.ask.is_empty() && s.panes[s.focus].term.modes().bracketed_paste { send(id,seq) }
+                i += 6
+                continue
+            }
+        }
+        if b == 27 && !s.ask.is_empty() && s.paste != source && i+2 < data.len() && (data[i+1] == '[' || data[i+1] == 'O') {
+            // Skip whole key sequences; only a lone Escape cancels the prompt.
+            i += 2
+            while i+1 < data.len() && data[i] < 64 { i += 1 }
+            i += 1
+            continue
+        }
+        if s.paste == source && !s.ask.is_empty() {
+            // Pasted newlines must not submit the prompt and spill into the shell.
+            if b >= 32 && b != 127 { ask_key(mut s,b) }
+        } else if s.paste == source {
+            let start = i
+            while i+1 < data.len() && data[i+1] != 27 { i += 1 }
+            type_in(mut s,data[start..i+1])
+        } else if !s.choices.is_empty() {
+            tree_key(mut s,source,b)
+        } else if !s.ask.is_empty() { ask_key(mut s,b) }
+        else if s.copy { copy_key(mut s,source,b) }
+        else if s.confirm.len() > 0 {
+            let q = s.confirm == "Close workspace? (y/n)"
+            let x = s.confirm == "Close pane? (y/n)"
+            s.confirm = ""
+            s.redraw = true
+            if b == 'y' && q { s.quit = true; return }
+            if b == 'y' && x { Host.close(id); remove(mut s,s.focus); return }
+            if !q && !x { continue }
+        } else if s.pending == source {
+            s.pending = 0
+            if b == s.prefix { Host.write(id,data[i..i+1]) }
+            else {
+                let k = if b == 32 { "Space" } else { std.text.from_utf8_lossy(data[i..i+1]) }
+                if b > 0 && b <= 26 {
+                    let letter = std.bytes.Bytes.new()
+                    letter.push_byte(b+96)
+                    k = "C-"
+                    k.push(letter.into_str() ?? "")
+                } else if b == 27 && i+1 < data.len() {
+                    i += 1
+                    k = "M-"
+                    k.push(std.text.from_utf8_lossy(data[i..i+1]))
+                }
+                key(mut s,source,k)
+            }
+        } else if b == s.prefix { s.pending = source }
+        else {
+            let start = i
+            while i+1 < data.len() && data[i+1] != s.prefix && data[i+1] != 27 { i += 1 }
+            type_in(mut s,data[start..i+1])
+        }
+        i += 1
+    }
+}
